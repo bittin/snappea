@@ -6,7 +6,7 @@ use crate::capture::Capture;
 use crate::capture::PortalContext;
 use crate::capture::ScreenshotImage;
 use crate::capture::flow::{get_img_path, img_file_name, save_rgba, stitch_outputs};
-use crate::config::{Config, SaveLocationChoice};
+use crate::config::{CaptureMode, Config, SaveLocationChoice};
 use crate::geometry::Rect;
 use crate::wayland::CaptureSource;
 use crate::wayland::WaylandHelper;
@@ -14,8 +14,7 @@ use std::collections::HashMap;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Sender;
 use wayland_client::protocol::wl_output::WlOutput;
-use zbus::zvariant;
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 // XDG Desktop Portal types.
 
@@ -25,26 +24,26 @@ pub const PORTAL_RESPONSE_CANCELLED: u32 = 1;
 pub const PORTAL_RESPONSE_OTHER: u32 = 2;
 
 /// Portal response wrapper for D-Bus responses
-#[derive(zvariant::Type)]
-#[zvariant(signature = "(ua{sv})")]
-pub enum PortalResponse<T: zvariant::Type + serde::Serialize> {
+#[derive(zbus::Type)]
+#[zbus(signature = "(ua{sv})")]
+pub enum PortalResponse<T: zbus::Type + serde::Serialize> {
     Success(T),
     Cancelled,
     Other,
 }
 
-impl<T: zvariant::Type + serde::Serialize> serde::Serialize for PortalResponse<T> {
+impl<T: zbus::Type + serde::Serialize> serde::Serialize for PortalResponse<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Success(res) => (PORTAL_RESPONSE_SUCCESS, res).serialize(serializer),
             Self::Cancelled => (
                 PORTAL_RESPONSE_CANCELLED,
-                HashMap::<String, zvariant::Value>::new(),
+                HashMap::<String, zbus::Variant>::new(),
             )
                 .serialize(serializer),
             Self::Other => (
                 PORTAL_RESPONSE_OTHER,
-                HashMap::<String, zvariant::Value>::new(),
+                HashMap::<String, zbus::Variant>::new(),
             )
                 .serialize(serializer),
         }
@@ -60,8 +59,8 @@ pub const DBUS_PATH: &str = "/org/freedesktop/portal/desktop";
 // zvariant types for the Screenshot portal.
 
 /// Options a portal caller passes to `Screenshot`.
-#[derive(zvariant::DeserializeDict, zvariant::Type, Clone, Debug, Default)]
-#[zvariant(signature = "a{sv}")]
+#[derive(zbus::DeserializeDict, zbus::Type, Clone, Debug, Default)]
+#[zbus(signature = "a{sv}")]
 pub struct ScreenshotOptions {
     /// Whether to show the selection UI. Off means capture every screen at once.
     /// The spec's `modal` option is ignored, since the selection UI is a layer
@@ -70,15 +69,15 @@ pub struct ScreenshotOptions {
 }
 
 /// Result returned from a successful screenshot
-#[derive(zvariant::SerializeDict, zvariant::Type)]
-#[zvariant(signature = "a{sv}")]
+#[derive(zbus::SerializeDict, zbus::Type)]
+#[zbus(signature = "a{sv}")]
 pub struct ScreenshotResult {
     pub uri: String,
 }
 
 /// Result returned from a successful `PickColor`.
-#[derive(zvariant::SerializeDict, zvariant::Type)]
-#[zvariant(signature = "a{sv}")]
+#[derive(zbus::SerializeDict, zbus::Type)]
+#[zbus(signature = "a{sv}")]
 pub struct PickColorResult {
     /// Red, green and blue in 0.0 to 1.0.
     pub color: (f64, f64, f64),
@@ -92,8 +91,10 @@ pub const CONTROL_PATH: &str = "/io/github/hojjatabdollahi/snappea";
 /// Commands that can be sent to a running instance
 #[derive(Debug, Clone, Copy)]
 pub enum ControlCommand {
-    /// Take a screenshot (opens the selection UI)
+    /// Open the selection UI in the mode used last
     TakeScreenshot,
+    /// Open the selection UI in this mode
+    Open(CaptureMode),
     /// Stop the recording in progress, if there is one
     ToggleRecording,
     /// Quit the application
@@ -102,9 +103,11 @@ pub enum ControlCommand {
 
 impl ControlCommand {
     /// The D-Bus method on the control interface.
-    const fn method(self) -> &'static str {
+    pub const fn method(self) -> &'static str {
         match self {
             Self::TakeScreenshot => "TakeScreenshot",
+            Self::Open(CaptureMode::Screenshot) => "OpenScreenshot",
+            Self::Open(CaptureMode::Video) => "OpenRecording",
             Self::ToggleRecording => "ToggleRecording",
             Self::Quit => "Quit",
         }
@@ -124,10 +127,24 @@ impl ControlInterface {
 
 #[zbus::interface(name = "io.github.hojjatabdollahi.snappea.Control")]
 impl ControlInterface {
-    /// Take a screenshot: opens the selection UI
+    /// Open the selection UI in the mode used last
     async fn take_screenshot(&self) -> bool {
         log::info!("D-Bus: TakeScreenshot command received");
         self.tx.send(ControlCommand::TakeScreenshot).await.is_ok()
+    }
+
+    /// Open the selection UI in screenshot mode
+    async fn open_screenshot(&self) -> bool {
+        log::info!("D-Bus: OpenScreenshot command received");
+        let open = ControlCommand::Open(CaptureMode::Screenshot);
+        self.tx.send(open).await.is_ok()
+    }
+
+    /// Open the selection UI in video mode
+    async fn open_recording(&self) -> bool {
+        log::info!("D-Bus: OpenRecording command received");
+        let open = ControlCommand::Open(CaptureMode::Video);
+        self.tx.send(open).await.is_ok()
     }
 
     /// Toggle recording: stops recording if active
@@ -211,7 +228,7 @@ trait Notifications {
         summary: &str,
         body: &str,
         actions: &[&str],
-        hints: HashMap<&str, &Value<'_>>,
+        hints: HashMap<&str, &Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
 }
@@ -235,7 +252,7 @@ fn send(summary: &str, body: &str) -> Result<(), Box<dyn std::error::Error>> {
     rt.block_on(async {
         let conn = zbus::Connection::session().await?;
         let proxy = NotificationsProxy::new(&conn).await?;
-        let hints: HashMap<&str, &Value<'_>> = HashMap::new();
+        let hints: HashMap<&str, &Variant<'_>> = HashMap::new();
         proxy
             .notify(
                 "SnapPea",
@@ -357,7 +374,7 @@ pub enum Event {
 impl Screenshot {
     async fn screenshot(
         &self,
-        handle: zvariant::ObjectPath<'_>,
+        handle: zbus::ObjectPath<'_>,
         app_id: &str,
         parent_window: &str,
         options: ScreenshotOptions,
@@ -442,7 +459,9 @@ impl Screenshot {
             tx,
             expects_response: true,
         };
-        let capture = Capture::new(portal, output_images, &Config::load());
+        let config = Config::load();
+        let windows = crate::capture::windows(&self.wayland_helper, config.click_selects_window);
+        let capture = Capture::new(portal, output_images, windows, &config);
         if let Err(err) = self.tx.send(Event::Screenshot(Box::new(capture))).await {
             // Distinct from the *response* path below: this means the UI event
             // loop isn't listening, so the request can't be shown at all.
@@ -459,10 +478,10 @@ impl Screenshot {
     #[allow(clippy::unused_self, clippy::needless_pass_by_value)]
     fn pick_color(
         &self,
-        handle: zvariant::ObjectPath<'_>,
+        handle: zbus::ObjectPath<'_>,
         app_id: &str,
         parent_window: &str,
-        options: HashMap<String, zvariant::OwnedValue>,
+        options: HashMap<String, zbus::OwnedVariant>,
     ) -> PortalResponse<PickColorResult> {
         // Not implemented. Say so, since the caller gets no other sign.
         log::info!(

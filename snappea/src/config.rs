@@ -340,6 +340,9 @@ pub struct Config {
     pub freehand_choice: ShapeTool,
     /// Color for shape annotations
     pub shape_color: AnnotateColor,
+    /// Background behind new text labels: none, white or black
+    #[serde(default)]
+    pub text_backdrop: viewer_tools::annotate::TextBackdrop,
     /// Stroke thickness (logical units) used for new shape annotations
     #[serde(default = "default_shape_thickness")]
     pub shape_thickness: f32,
@@ -355,9 +358,15 @@ pub struct Config {
     /// Scan a selection for QR codes as soon as it is made
     #[serde(default = "default_recognize_qr_codes")]
     pub recognize_qr_codes: bool,
+    /// A click without a drag selects the window under it
+    #[serde(default = "default_click_selects_window")]
+    pub click_selects_window: bool,
     /// Magnifier zoom level (range 1.5-10.0)
     #[serde(default = "default_magnifier_magnification")]
     pub magnifier_magnification: f32,
+    /// Ring thickness of new magnifiers, in logical pixels
+    #[serde(default = "default_magnifier_ring_width")]
+    pub magnifier_ring_width: f32,
     /// Delay in seconds for the "delayed screenshot" toolbar button
     #[serde(default)]
     pub capture_delay_secs: u32,
@@ -403,6 +412,14 @@ pub struct Config {
 
 const fn default_magnifier_magnification() -> f32 {
     2.5
+}
+
+const fn default_magnifier_ring_width() -> f32 {
+    3.0
+}
+
+const fn default_click_selects_window() -> bool {
+    true
 }
 
 const fn default_recognize_qr_codes() -> bool {
@@ -491,17 +508,20 @@ impl Config {
     where
         T: serde::Serialize + Send + 'static,
     {
-        std::thread::spawn(move || {
-            use cosmic_config::ConfigSet;
-            match cosmic_config::Config::new(Self::ID, Self::VERSION) {
-                Ok(config) => {
-                    if let Err(err) = config.set(key, value) {
-                        log::error!("Failed to save config key {key}: {err:?}");
-                    }
+        std::thread::spawn(move || Self::store_now(key, value));
+    }
+
+    /// Persist one setting before returning, for when the next step reads it back.
+    pub fn store_now<T: serde::Serialize>(key: &'static str, value: T) {
+        use cosmic_config::ConfigSet;
+        match cosmic_config::Config::new(Self::ID, Self::VERSION) {
+            Ok(config) => {
+                if let Err(err) = config.set(key, value) {
+                    log::error!("Failed to save config key {key}: {err:?}");
                 }
-                Err(err) => log::error!("Could not open config to save {key}: {err:?}"),
             }
-        });
+            Err(err) => log::error!("Could not open config to save {key}: {err:?}"),
+        }
     }
 
     /// Persist several settings as one transaction on a background thread.
@@ -538,13 +558,16 @@ impl Default for Config {
             shape_choice: default_shape_choice(),
             freehand_choice: default_freehand_choice(),
             shape_color: AnnotateColor::RED,
+            text_backdrop: viewer_tools::annotate::TextBackdrop::default(),
             highlighter_thickness: default_highlighter_thickness(),
             shape_thickness: SHAPE_THICKNESS_DEFAULT,
             text_font_size: TEXT_SIZE_DEFAULT,
             primary_redact_tool: RedactTool::Redact,
             pixelation_block_size: 16,
             recognize_qr_codes: default_recognize_qr_codes(),
+            click_selects_window: default_click_selects_window(),
             magnifier_magnification: default_magnifier_magnification(),
+            magnifier_ring_width: default_magnifier_ring_width(),
             capture_delay_secs: 0,
             video_encoder: None,
             video_container: Container::Mp4,

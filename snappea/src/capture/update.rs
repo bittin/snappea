@@ -51,6 +51,15 @@ use viewer_tools::annotate::ShapeKind;
 use viewer_tools::annotate::ShapeOperation;
 use wayland_client::protocol::wl_output::WlOutput;
 
+/// Shortest drag that draws a shape, in logical pixels. Anything less was a click.
+const MIN_SHAPE_DRAG: f32 = 8.0;
+
+pub const MAGNIFIER_MIN_ZOOM: f32 = 1.5;
+pub const MAGNIFIER_MAX_ZOOM: f32 = 10.0;
+
+/// Minimum distance between two sampled freehand points, in logical units.
+const PENCIL_MIN_STEP: f32 = 1.5;
+
 /// Drive the color picker and adopt the color it applies. `AppliedColor`,
 /// `ActionFinished` and `ToggleColorPicker` can all carry one, as in cosmic-viewer.
 pub fn handle_color_picker(
@@ -80,9 +89,8 @@ pub fn handle_color_picker(
     if adopts
         && (!closing || was_active)
         && let Some(color) = app.color_picker.get_applied_color()
-        && let Some(capture) = app.capture.as_mut()
     {
-        capture.ui.shape_color = AnnotateColor(color);
+        let _ = handle_tool_msg(app, ToolMsg::SetAnnotateColor(AnnotateColor(color)));
     }
 
     // Confirming closes the panel, like choosing a preset.
@@ -510,6 +518,49 @@ pub fn handle_capture_msg(app: &mut App, msg: ActionMsg) -> cosmic::Task<crate::
         }
         ActionMsg::RecordRegion => start_recording(app),
         ActionMsg::Choice(c) => set_choice(app, c),
+        ActionMsg::WindowAt(x, y) => {
+            let Some(capture) = app.capture.as_ref() else {
+                return cosmic::Task::none();
+            };
+            let current = match &capture.selection.choice {
+                Choice::Rectangle(r, drag) => Some((*r, *drag)),
+                _ => None,
+            };
+            let picked = crate::capture::window_at(x, y, &capture.windows, current.map(|c| c.0))
+                .map(|(r, _, title)| (*r, title.clone()));
+            let rect = picked
+                .as_ref()
+                .map(|(r, _)| *r)
+                .or_else(|| {
+                    current
+                        .filter(|(_, drag)| *drag == DragState::Move)
+                        .map(|c| c.0)
+                })
+                .unwrap_or_default();
+            let task = set_choice(app, Choice::Rectangle(rect, DragState::None));
+            let Some((capture, (_, title))) = app.capture.as_mut().zip(picked) else {
+                return task;
+            };
+            let shown = Instant::now();
+            capture.ui.window_title = Some((title, shown));
+            let expire = cosmic::Task::perform(
+                tokio::time::sleep(std::time::Duration::from_secs(1)),
+                move |()| AppMsg::Screenshot(Msg::window_title_expired(shown)),
+            );
+            task.chain(expire)
+        }
+        ActionMsg::WindowTitleExpired(shown) => {
+            if let Some(capture) = app.capture.as_mut()
+                && capture
+                    .ui
+                    .window_title
+                    .as_ref()
+                    .is_some_and(|(_, at)| *at == shown)
+            {
+                capture.ui.window_title = None;
+            }
+            cosmic::Task::none()
+        }
         ActionMsg::OutputChanged(wl_output) => focus_output(app, wl_output),
         ActionMsg::OpenUrl(url) => open_url_and_close(app, url),
         ActionMsg::ToggleCaptureMode(is_video) => {
@@ -1043,12 +1094,6 @@ pub fn handle_set_as_default_portal(capture: &mut Capture) -> cosmic::Task<AppMs
     cosmic::Task::none()
 }
 
-pub const MAGNIFIER_MIN_ZOOM: f32 = 1.5;
-pub const MAGNIFIER_MAX_ZOOM: f32 = 10.0;
-
-/// Minimum distance between two sampled freehand points, in logical units.
-const PENCIL_MIN_STEP: f32 = 1.5;
-
 pub fn apply_draw(capture: &mut Capture, msg: DrawMsg) {
     match msg {
         DrawMsg::Shape(kind, action) => handle_shape(capture, kind, action),
@@ -1074,12 +1119,45 @@ pub fn apply_draw(capture: &mut Capture, msg: DrawMsg) {
                     m.set_geometry(center, radius);
                 });
         }
+        DrawMsg::MagnifierMoveSource(index, x, y) => {
+            capture.annotations.selected = Some(index);
+            capture
+                .annotations
+                .edit_selected::<MagnifierOperation>(|m| m.set_source(Point::new(x, y)));
+        }
+        DrawMsg::MagnifierResizeSource(index, radius) => {
+            capture.annotations.selected = Some(index);
+            capture
+                .annotations
+                .edit_selected::<MagnifierOperation>(|m| m.set_source_radius(radius));
+        }
+        DrawMsg::ResizeAnnotation(index, handle, x, y) => {
+            capture.annotations.selected = Some(index);
+            let point = Point::new(x, y);
+            capture
+                .annotations
+                .edit_selected::<ShapeOperation>(|shape| match shape.kind {
+                    ShapeKind::Line | ShapeKind::Arrow => {
+                        *(if handle == 0 {
+                            &mut shape.start
+                        } else {
+                            &mut shape.end
+                        }) = point;
+                    }
+                    _ => set_box_handle(&mut shape.start, &mut shape.end, handle, point),
+                });
+            capture
+                .annotations
+                .edit_selected::<PixelateOperation>(|pixelate| {
+                    set_box_handle(&mut pixelate.start, &mut pixelate.end, handle, point);
+                });
+        }
         DrawMsg::MagnifierSetZoom(index, zoom) => {
             capture.annotations.selected = Some(index);
             let zoom = zoom.clamp(MAGNIFIER_MIN_ZOOM, MAGNIFIER_MAX_ZOOM);
             capture
                 .annotations
-                .edit_selected::<MagnifierOperation>(|m| m.magnification = zoom);
+                .edit_selected::<MagnifierOperation>(|m| m.set_zoom(zoom));
         }
         DrawMsg::Redact(action) => handle_redact(capture, action),
         DrawMsg::Pixelate(action) => handle_pixelate(capture, action),
@@ -1125,6 +1203,10 @@ fn handle_shape(capture: &mut Capture, kind: ShapeKind, action: DrawAction) {
         DrawAction::Move(..) => {}
         DrawAction::End(x, y) => {
             if let Some((sx, sy)) = capture.annotations.shape_drawing.take() {
+                // A click without a drag draws nothing.
+                if (x - sx).hypot(y - sy) < MIN_SHAPE_DRAG {
+                    return;
+                }
                 capture.annotations.commit(Box::new(ShapeOperation::new(
                     kind,
                     Point::new(sx, sy),
@@ -1132,6 +1214,7 @@ fn handle_shape(capture: &mut Capture, kind: ShapeKind, action: DrawAction) {
                     capture.ui.shape_color.0,
                     capture.ui.shape_thickness,
                 )));
+                capture.annotations.selected = Some(capture.annotations.stack.len() - 1);
             }
         }
     }
@@ -1192,18 +1275,20 @@ fn handle_magnifier(capture: &mut Capture, action: DrawAction) {
             }
         }
         DrawAction::Move(..) => {}
+        // The second click places the magnifier, the source circle was placed by the first
         DrawAction::End(x, y) => {
             if let Some((sx, sy)) = capture.annotations.magnifier_drawing.take() {
-                let loupe = MagnifierOperation::new(
+                let mut loupe = MagnifierOperation::new(
                     Point::new(sx, sy),
                     Point::new(x, y),
                     capture.ui.magnifier_magnification,
                     capture.ui.shape_color.0,
                 );
                 // Ignore a click without a drag.
-                if loupe.radius() < MIN_MAGNIFIER_RADIUS {
+                if loupe.radius() < MIN_SHAPE_DRAG {
                     return;
                 }
+                loupe.ring_width = capture.ui.magnifier_ring_width;
                 capture.annotations.commit(Box::new(loupe));
                 // Selected straight away, so its zoom can be adjusted.
                 capture.annotations.selected = Some(capture.annotations.stack.len() - 1);
@@ -1211,9 +1296,6 @@ fn handle_magnifier(capture: &mut Capture, action: DrawAction) {
         }
     }
 }
-
-/// Smallest loupe a drag creates, in logical pixels. Anything less was a click.
-const MIN_MAGNIFIER_RADIUS: f32 = 8.0;
 
 fn handle_redact(capture: &mut Capture, action: DrawAction) {
     match action {
@@ -1244,14 +1326,27 @@ fn handle_pixelate(capture: &mut Capture, action: DrawAction) {
         DrawAction::Move(..) => {}
         DrawAction::End(x, y) => {
             if let Some((sx, sy)) = capture.annotations.pixelate_drawing.take() {
+                // A click without a drag draws nothing.
+                if (x - sx).hypot(y - sy) < MIN_SHAPE_DRAG {
+                    return;
+                }
                 capture.annotations.commit(Box::new(PixelateOperation::new(
                     Point::new(sx, sy),
                     Point::new(x, y),
                     capture.ui.pixelation_block_size as f32,
                 )));
+                capture.annotations.selected = Some(capture.annotations.stack.len() - 1);
             }
         }
     }
+}
+
+fn set_box_handle(start: &mut Point, end: &mut Point, which: usize, point: Point) {
+    let min = Point::new(start.x.min(end.x), start.y.min(end.y));
+    let max = Point::new(start.x.max(end.x), start.y.max(end.y));
+    let fixed = if which == 0 { max } else { min };
+    *start = Point::new(fixed.x.min(point.x), fixed.y.min(point.y));
+    *end = Point::new(fixed.x.max(point.x), fixed.y.max(point.y));
 }
 
 /// Handle a `ToolMsg`. Returns whether config needs saving.
@@ -1333,6 +1428,8 @@ pub fn apply_tool(capture: &mut Capture, msg: ToolMsg) -> bool {
             true // needs config save
         }
         ToolMsg::SetShapeThickness(v) => {
+            // Choosing a size closes the popup
+            capture.ui.stroke_popup_open = false;
             // A picked annotation takes the new size itself. The defaults stay.
             if capture.annotations.resize_selected(v) {
                 return false;
@@ -1341,7 +1438,7 @@ pub fn apply_tool(capture: &mut Capture, msg: ToolMsg) -> bool {
             if capture.annotations.pixelate_mode {
                 capture.ui.pixelation_block_size = v as u32;
             } else if capture.annotations.magnifier_mode {
-                capture.ui.magnifier_magnification = v;
+                capture.ui.magnifier_ring_width = v;
             } else if capture.annotations.highlighter_mode {
                 capture.ui.highlighter_thickness = v;
             } else {
@@ -1385,11 +1482,13 @@ pub fn save_tool_config(capture: &Capture) {
         tx.set("shape_choice", ui.shape_choice)?;
         tx.set("freehand_choice", ui.freehand_choice)?;
         tx.set("shape_color", ui.shape_color)?;
+        tx.set("text_backdrop", ui.text_format.backdrop)?;
         tx.set("shape_thickness", ui.shape_thickness)?;
         tx.set("highlighter_thickness", ui.highlighter_thickness)?;
         tx.set("primary_redact_tool", ui.primary_redact_tool)?;
         tx.set("pixelation_block_size", ui.pixelation_block_size)?;
         tx.set("magnifier_magnification", ui.magnifier_magnification)?;
+        tx.set("magnifier_ring_width", ui.magnifier_ring_width)?;
         tx.set("pencil_color", ui.pencil_color)?;
         tx.set("pencil_fade_duration", ui.pencil_fade_duration)?;
         tx.set("pencil_thickness", ui.pencil_thickness)?;

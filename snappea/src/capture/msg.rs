@@ -45,6 +45,7 @@ pub enum TextAction {
     AlignActivated(segmented_button::Entity),
     /// The font and style popup opened or closed
     TogglePopup,
+    BackdropActivated(segmented_button::Entity),
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,9 @@ pub enum DrawMsg {
     MagnifierMove(usize, f32, f32),
     MagnifierResize(usize, f32),
     MagnifierSetZoom(usize, f32),
+    MagnifierMoveSource(usize, f32, f32),
+    MagnifierResizeSource(usize, f32),
+    ResizeAnnotation(usize, usize, f32, f32),
     Redact(DrawAction),
     Pixelate(DrawAction),
     ToggleMoveMode,
@@ -126,6 +130,8 @@ pub enum ActionMsg {
     ToggleRecordingAnnotation,
     ToggleCaptureMode(bool),
     Choice(Choice),
+    WindowAt(i32, i32),
+    WindowTitleExpired(Instant),
     OutputChanged(WlOutput),
     OpenUrl(String),
 }
@@ -230,6 +236,15 @@ impl Msg {
     pub const fn magnifier_resize(index: usize, radius: f32) -> Self {
         Self::Draw(DrawMsg::MagnifierResize(index, radius))
     }
+    pub const fn magnifier_move_source(index: usize, x: f32, y: f32) -> Self {
+        Self::Draw(DrawMsg::MagnifierMoveSource(index, x, y))
+    }
+    pub const fn magnifier_resize_source(index: usize, radius: f32) -> Self {
+        Self::Draw(DrawMsg::MagnifierResizeSource(index, radius))
+    }
+    pub const fn resize_annotation(index: usize, handle: usize, x: f32, y: f32) -> Self {
+        Self::Draw(DrawMsg::ResizeAnnotation(index, handle, x, y))
+    }
     pub const fn magnifier_set_zoom(index: usize, zoom: f32) -> Self {
         Self::Draw(DrawMsg::MagnifierSetZoom(index, zoom))
     }
@@ -286,6 +301,18 @@ impl Msg {
     pub const fn close_shape_popup() -> Self {
         Self::Tool(ToolMsg::ShapePopup(ToolPopupAction::Close))
     }
+    pub const fn close_freehand_popup() -> Self {
+        Self::Tool(ToolMsg::FreehandPopup(ToolPopupAction::Close))
+    }
+    pub const fn close_stroke_popup() -> Self {
+        Self::Tool(ToolMsg::StrokePopup(ToolPopupAction::Close))
+    }
+    pub const fn close_font_popup() -> Self {
+        Self::Tool(ToolMsg::FontPopup(ToolPopupAction::Close))
+    }
+    pub const fn close_delay_popup() -> Self {
+        Self::Tool(ToolMsg::DelayPopup(ToolPopupAction::Close))
+    }
     pub const fn set_shape_color(color: AnnotateColor) -> Self {
         Self::Tool(ToolMsg::SetAnnotateColor(color))
     }
@@ -334,6 +361,12 @@ impl Msg {
     }
     pub const fn choice(c: Choice) -> Self {
         Self::Action(ActionMsg::Choice(c))
+    }
+    pub const fn window_at(x: i32, y: i32) -> Self {
+        Self::Action(ActionMsg::WindowAt(x, y))
+    }
+    pub const fn window_title_expired(shown: Instant) -> Self {
+        Self::Action(ActionMsg::WindowTitleExpired(shown))
     }
     pub const fn output_changed(output: WlOutput) -> Self {
         Self::Action(ActionMsg::OutputChanged(output))

@@ -57,6 +57,7 @@ pub struct App {
     pub font_families: Vec<&'static str>,
     pub text_style_model: cosmic::widget::segmented_button::MultiSelectModel,
     pub text_align_model: cosmic::widget::segmented_button::SingleSelectModel,
+    pub text_backdrop_model: cosmic::widget::segmented_button::SingleSelectModel,
     pub countdown: Option<crate::capture::countdown::Countdown>,
     pub recording_indicator: Option<RecordingIndicator>,
     /// Whether running in direct screenshot mode (no D-Bus portal)
@@ -138,6 +139,8 @@ pub enum Msg {
     Control(ControlCommand),
     /// A layer surface was closed by the compositor (e.g. output disconnected)
     LayerClosed(window::Id),
+    /// The window list, for a capture that started before it had arrived
+    WindowsReady(Vec<crate::capture::Window>),
     /// Failsafe fired ~500 ms after screenshot capture arrive if no windows were created.
     RetryPendingWindows,
     /// The delayed capture's countdown: its timers, the toolbar morph and the pill.
@@ -207,6 +210,18 @@ impl App {
                 set_keyboard_interactivity(w.id, wlr_layer::KeyboardInteractivity::None),
             ]
         }))
+    }
+
+    /// Open the selection UI on a control command, in `mode` when given.
+    fn open_ui(&self, mode: Option<crate::config::CaptureMode>) {
+        log::info!("Control: open the UI requested ({mode:?})");
+        if let Some(tx) = &self.tx {
+            let tx = tx.clone();
+            let helper = self.wayland_helper.clone();
+            tokio::spawn(async move {
+                trigger_screenshot(helper, tx, mode).await;
+            });
+        }
     }
 
     /// Hand the selected output's overlay to the recording chrome. The others stay
@@ -427,6 +442,7 @@ impl cosmic::Application for App {
                 font_families: viewer_tools::annotate::font_families(),
                 text_style_model: crate::capture::text::text_style_model(),
                 text_align_model: crate::capture::text::text_align_model(),
+                text_backdrop_model: crate::capture::text::text_backdrop_model(),
                 countdown: None,
                 recording_indicator: None,
                 direct_screenshot: flags.direct_screenshot,
@@ -561,27 +577,23 @@ impl cosmic::Application for App {
                 .as_mut()
                 .map_or_else(cosmic::iced::Task::none, |indicator| indicator.update(m)),
             Msg::Control(cmd) => {
+                let opens_ui = matches!(
+                    cmd,
+                    ControlCommand::TakeScreenshot | ControlCommand::Open(_)
+                );
+                if (opens_ui || matches!(cmd, ControlCommand::ToggleRecording))
+                    && crate::recording::is_recording()
+                {
+                    log::info!("Control: {cmd:?} while recording, stopping the recording");
+                    return self.update(Msg::Screenshot(crate::capture::msg::Msg::Action(
+                        crate::capture::msg::ActionMsg::StopRecording,
+                    )));
+                }
                 match cmd {
-                    ControlCommand::TakeScreenshot => {
-                        log::info!("Control: Take screenshot requested");
-                        if let Some(tx) = &self.tx {
-                            let tx = tx.clone();
-                            let helper = self.wayland_helper.clone();
-                            tokio::spawn(async move {
-                                // Trigger a new screenshot by sending the appropriate event
-                                // This simulates what would happen on PrintScreen
-                                trigger_screenshot(helper, tx).await;
-                            });
-                        }
-                    }
+                    ControlCommand::TakeScreenshot => self.open_ui(None),
+                    ControlCommand::Open(mode) => self.open_ui(Some(mode)),
                     ControlCommand::ToggleRecording => {
-                        log::info!("Control: Toggle recording requested");
-                        if crate::recording::is_recording() {
-                            // Stop recording
-                            return self.update(Msg::Screenshot(crate::capture::msg::Msg::Action(
-                                crate::capture::msg::ActionMsg::StopRecording,
-                            )));
-                        }
+                        log::info!("Control: Toggle recording requested, nothing to stop");
                     }
                     ControlCommand::Quit => {
                         log::info!("Control: Quit requested");
@@ -596,6 +608,15 @@ impl cosmic::Application for App {
                 );
                 self.dummy_id = window::Id::unique();
                 dummy_surface(self.dummy_id)
+            }
+            // only once, changes after screenshot UI is open shouldn't be considered
+            Msg::WindowsReady(windows) => {
+                if let Some(capture) = self.capture.as_mut()
+                    && capture.windows.is_empty()
+                {
+                    capture.windows = windows;
+                }
+                cosmic::iced::Task::none()
             }
             Msg::Keyboard(_) | Msg::Ignore | Msg::LayerClosed(_) => cosmic::iced::Task::none(),
             Msg::RetryPendingWindows => {
@@ -632,6 +653,8 @@ impl cosmic::Application for App {
                     return cosmic::iced::Task::none();
                 }
                 capture.output_images = output_images;
+                capture.windows =
+                    crate::capture::windows(&self.wayland_helper, capture.ui.click_selects_window);
                 capture.annotations = crate::capture::AnnotationState::default();
                 capture.detection = crate::capture::DetectionState::default();
                 capture.selection.has_mouse_entered = false;
@@ -913,13 +936,13 @@ pub async fn process_changes(
             let (tx, rx) = tokio::sync::mpsc::channel(10);
             let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(10);
 
-            let connection = zbus::connection::Builder::session()?
-                .name(DBUS_NAME)?
+            let connection = zbus::connection::Builder::session()
+                .name(DBUS_NAME)
                 .serve_at(
                     DBUS_PATH,
                     crate::dbus::Screenshot::new(wayland_helper.clone(), tx.clone()),
-                )?
-                .serve_at(CONTROL_PATH, ControlInterface::new(ctrl_tx))?
+                )
+                .serve_at(CONTROL_PATH, ControlInterface::new(ctrl_tx))
                 .build()
                 .await?;
             log::info!(
@@ -1022,9 +1045,9 @@ pub fn direct_screenshot_subscription(
 async fn register_control(
     ctrl_tx: tokio::sync::mpsc::Sender<ControlCommand>,
 ) -> zbus::Result<zbus::Connection> {
-    let connection = zbus::connection::Builder::session()?
-        .name(DBUS_NAME)?
-        .serve_at(CONTROL_PATH, ControlInterface::new(ctrl_tx))?
+    let connection = zbus::connection::Builder::session()
+        .name(DBUS_NAME)
+        .serve_at(CONTROL_PATH, ControlInterface::new(ctrl_tx))
         .build()
         .await?;
     log::info!("D-Bus control interface registered at {CONTROL_PATH}");
@@ -1086,14 +1109,27 @@ async fn fresh_capture(helper: &crate::wayland::WaylandHelper) -> Option<crate::
         tx,
         expects_response: false,
     };
-    Some(Capture::new(portal, output_images, &config))
+    // Read in the same time as the screenshots, so the two agree.
+    let windows = crate::capture::windows(helper, config.click_selects_window);
+    Some(Capture::new(portal, output_images, windows, &config))
 }
 
 /// Take a screenshot on a D-Bus control command.
 async fn trigger_screenshot(
     helper: crate::wayland::WaylandHelper,
     tx: tokio::sync::mpsc::Sender<crate::dbus::Event>,
+    mode: Option<crate::config::CaptureMode>,
 ) {
+    if let Some(mode) = mode {
+        // Written before the capture, which reads it back when it opens.
+        let written = tokio::task::spawn_blocking(move || {
+            crate::config::Config::store_now("last_mode", mode);
+        })
+        .await;
+        if let Err(e) = written {
+            log::error!("Failed to save the capture mode: {e}");
+        }
+    }
     if let Some(capture) = fresh_capture(&helper).await
         && let Err(e) = tx
             .send(crate::dbus::Event::Screenshot(Box::new(capture)))

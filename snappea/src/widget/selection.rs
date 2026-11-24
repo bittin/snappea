@@ -18,7 +18,7 @@ use crate::geometry::Rect;
 use crate::widget::drawing::draw_inactive_overlay_with_hint;
 use crate::widget::drawing::draw_selection_frame_with_handles;
 use crate::widget::output_selection::OutputSelection;
-use crate::widget::overlays::magnifier_overlays::draw_magnifier_handles;
+use crate::widget::overlays::magnifier_overlays::draw_handles;
 use crate::widget::overlays::status_overlays::draw_ocr_overlays;
 use crate::widget::overlays::status_overlays::draw_ocr_status_indicator;
 use crate::widget::overlays::status_overlays::draw_qr_code_overlays;
@@ -40,7 +40,7 @@ use cosmic::iced::core::widget::Tree;
 use cosmic::iced::widget::canvas;
 use cosmic::widget::image;
 use viewer_tools::annotate::{
-    MagnifierOperation, PixelateOperation, ShapeOperation, TextOperation,
+    MagnifierOperation, PixelateOperation, RedactOperation, ShapeOperation, TextOperation,
 };
 
 /// Distance (logical px) from a magnifier's ring within which a drag resizes it
@@ -57,6 +57,9 @@ struct InteractionState {
     /// The move tool's last press: when, where (global) and what it hit, for
     /// telling a double-click on a label.
     last_press: Option<(std::time::Instant, f32, f32, Option<usize>)>,
+    /// A handle of the selected annotation is being dragged
+    resize: Option<(usize, usize, f32, f32)>,
+    ctrl_down: bool,
 }
 
 impl InteractionState {
@@ -85,8 +88,37 @@ enum MagnifierDrag {
         grab_dx: f32,
         grab_dy: f32,
     },
-    /// Resizing the loupe (radius follows the cursor)
+    /// Resizing the loupe by its handle
     Resize { index: usize },
+    /// Moving the source circle. Grab offset is (cursor - source).
+    MoveSource {
+        index: usize,
+        grab_dx: f32,
+        grab_dy: f32,
+    },
+    /// Resizing the source circle by its ring, which sets the zoom.
+    ResizeSource { index: usize },
+}
+
+/// How close a press must be to a handle to grab it.
+const HANDLE_GRAB: f32 = 8.0;
+
+fn loupe_handles(m: &MagnifierOperation) -> [Point; 2] {
+    let on = |center: Point, radius: f32| {
+        let d = radius * std::f32::consts::FRAC_1_SQRT_2;
+        Point::new(center.x + d, center.y + d)
+    };
+    [on(m.center(), m.radius()), on(m.source, m.source_radius)]
+}
+
+/// The two handles of the picked annotation
+#[derive(Clone, Copy)]
+struct Handles {
+    index: usize,
+    points: [Point; 2],
+    anchors: [Point; 2],
+    corners: bool,
+    kind: Option<viewer_tools::annotate::ShapeKind>,
 }
 
 /// Output context for multi-monitor support
@@ -161,6 +193,7 @@ impl<'a> ScreenshotSelectionWidget<'a> {
         font_families: &'a [&'static str],
         text_style_model: &'a cosmic::widget::segmented_button::MultiSelectModel,
         text_align_model: &'a cosmic::widget::segmented_button::SingleSelectModel,
+        text_backdrop_model: &'a cosmic::widget::segmented_button::SingleSelectModel,
         text: Option<&'a crate::capture::text::TextEdit>,
         output_ctx: OutputContext,
         has_ocr_text: bool,
@@ -206,6 +239,7 @@ impl<'a> ScreenshotSelectionWidget<'a> {
                 r,
                 drag_state,
                 move |s, r| Msg::choice(Choice::Rectangle(r, s)),
+                Msg::window_at,
                 Msg::set_move_offset,
                 screenshot_image,
                 image_scale,
@@ -273,6 +307,10 @@ impl<'a> ScreenshotSelectionWidget<'a> {
             on_ocr_copy: Msg::ocr_copy_and_close(),
             is_video_mode: ui.is_video_mode,
             is_recording: ui.is_recording,
+            popup_position: crate::widget::toolbar::popup_position(
+                ui.toolbar_pos.get(&output.name).map(|p| (p.x, p.y)),
+                output.logical_size.1 as f32,
+            ),
             progress: ui.toolbar_anim.progress(ui.now),
             on_capture_mode_photo: Msg::toggle_capture_mode(false),
             on_capture_mode_video: Msg::toggle_capture_mode(true),
@@ -323,9 +361,9 @@ impl<'a> ScreenshotSelectionWidget<'a> {
                         crate::config::ShapeTool::Pixelate,
                         ui.pixelation_block_size as f32,
                     ),
-                    magnification: picked_size(
+                    magnifier_ring_width: picked_size(
                         crate::config::ShapeTool::Magnifier,
-                        ui.magnifier_magnification,
+                        ui.magnifier_ring_width,
                     ),
                     shape_popup_open: ui.shape_popup_open,
                     freehand_popup_open: ui.freehand_popup_open,
@@ -361,6 +399,11 @@ impl<'a> ScreenshotSelectionWidget<'a> {
                     .on_activate(move |entity| Msg::text(TextAction::AlignActivated(entity)))
                     .into(),
                     on_text_format_popup: Msg::text(TextAction::TogglePopup),
+                    text_backdrop_control: cosmic::widget::segmented_control::horizontal(
+                        text_backdrop_model,
+                    )
+                    .on_activate(move |entity| Msg::text(TextAction::BackdropActivated(entity)))
+                    .into(),
                     stroke_popup_open: ui.stroke_popup_open,
                     can_undo: annotations.can_undo(),
                     can_redo: annotations.can_redo(),
@@ -516,6 +559,7 @@ impl<'a> ScreenshotSelectionWidget<'a> {
                 magnifier_drawing: annotations.magnifier_drawing,
                 pixelation_block_size: ui.pixelation_block_size as f32,
                 magnifier_magnification: ui.magnifier_magnification,
+                magnifier_ring_width: ui.magnifier_ring_width,
                 shape_mode: annotations.shape_mode,
                 pen_mode: annotations.pen_mode || annotations.highlighter_mode,
                 highlighter_mode: annotations.highlighter_mode,
@@ -594,7 +638,86 @@ impl<'a> ScreenshotSelectionWidget<'a> {
         ]
     }
 
-    /// Whether a point on this output is inside the region being captured.
+    fn picked_handles(&self) -> Option<Handles> {
+        use viewer_tools::annotate::ShapeKind;
+        let a = self.annotations;
+        let index = a.selected?;
+        let op = a.stack.get(index)?;
+        let any = op.as_any();
+        let pad = crate::widget::overlays::SELECTION_PAD;
+        let box_handles =
+            |b: cosmic::iced::Rectangle, anchors: [Point; 2], kind: Option<ShapeKind>| {
+                Some(Handles {
+                    index,
+                    points: [
+                        Point::new(b.x - pad, b.y - pad),
+                        Point::new(b.x + b.width + pad, b.y + b.height + pad),
+                    ],
+                    anchors,
+                    corners: true,
+                    kind,
+                })
+            };
+        let corners_of = |s: Point, e: Point| {
+            [
+                Point::new(s.x.min(e.x), s.y.min(e.y)),
+                Point::new(s.x.max(e.x), s.y.max(e.y)),
+            ]
+        };
+        if any.is::<MagnifierOperation>() {
+            return None;
+        }
+        if let Some(s) = any.downcast_ref::<ShapeOperation>() {
+            if a.shape_mode != Some(s.kind) {
+                return None;
+            }
+            return match s.kind {
+                ShapeKind::Line | ShapeKind::Arrow => Some(Handles {
+                    index,
+                    points: [s.start, s.end],
+                    anchors: [s.start, s.end],
+                    corners: false,
+                    kind: Some(s.kind),
+                }),
+                _ => box_handles(op.bounds()?, corners_of(s.start, s.end), Some(s.kind)),
+            };
+        }
+        if let Some(p) = any.downcast_ref::<PixelateOperation>() {
+            return a
+                .pixelate_mode
+                .then(|| box_handles(op.bounds()?, corners_of(p.start, p.end), None))
+                .flatten();
+        }
+        None
+    }
+
+    /// The picked annotation's handle under `point`, and which one it is.
+    fn handle_at(&self, point: Point) -> Option<(Handles, usize)> {
+        let handles = self.picked_handles()?;
+        let which = handles
+            .points
+            .iter()
+            .position(|p| point.distance(*p) <= HANDLE_GRAB)?;
+        Some((handles, which))
+    }
+
+    /// If the topmost annotation under `point` is of the same kind
+    /// the active tool, then select it instead of drawing another one.
+    /// except for pen, and highlighter.
+    fn own_kind_hit(&self, point: Point) -> Option<usize> {
+        let a = self.annotations;
+        a.operations().iter().rposition(|op| {
+            let any = op.as_any();
+            let own = any
+                .downcast_ref::<ShapeOperation>()
+                .is_some_and(|s| a.shape_mode == Some(s.kind))
+                || (a.text_mode && any.is::<TextOperation>())
+                || (a.pixelate_mode && any.is::<PixelateOperation>())
+                || (a.redact_mode && any.is::<RedactOperation>());
+            own && op.hit_test(point, false)
+        })
+    }
+
     fn inside_selection(&self, pos: Point) -> bool {
         self.selection_rect.is_some_and(|(x, y, w, h)| {
             pos.x >= x && pos.x <= x + w && pos.y >= y && pos.y <= y + h
@@ -785,7 +908,43 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
             );
         }
 
-        // Draw selection handles on the selected magnifier (when the tool is active)
+        if let Some((title, _)) = &self.ui.window_title
+            && let Choice::Rectangle(r, _) = &self.choice
+            && self.output_rect.contains(r.left, r.top)
+        {
+            let title = if title.chars().count() > 60 {
+                format!("{}...", title.chars().take(57).collect::<String>())
+            } else {
+                title.clone()
+            };
+            let approx_w = (title.len() as f32 * 16.0).mul_add(0.55, 32.0);
+            let approx_h = 16.0_f32.mul_add(1.4, 20.0);
+            // Inside the window, centered just below its top edge, kept on screen.
+            let left = (r.left - self.output_rect.left) as f32;
+            let top = (r.top - self.output_rect.top) as f32;
+            let x = (r.width() as f32 - approx_w).mul_add(0.5, left);
+            draw_status_badge(
+                renderer,
+                viewport,
+                &title,
+                x.clamp(0.0, (viewport.width - approx_w).max(0.0)),
+                (top + 12.0).clamp(0.0, (viewport.height - approx_h).max(0.0)),
+                theme.cosmic().accent_color().into(),
+                8.0,
+            );
+        }
+
+        // The picked annotation's two handles, while its own tool is active.
+        if let Some(handles) = self.picked_handles() {
+            let accent: cosmic::iced::Color = theme.cosmic().accent_color().into();
+            let local = handles.points.map(|p| {
+                (
+                    p.x - self.output_rect.left as f32,
+                    p.y - self.output_rect.top as f32,
+                )
+            });
+            draw_handles(renderer, viewport, &local, accent);
+        }
         if self.annotations.magnifier_mode
             && let Some(m) = self
                 .annotations
@@ -793,15 +952,13 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                 .and_then(|i| self.annotations.magnifier(i))
         {
             let accent: cosmic::iced::Color = theme.cosmic().accent_color().into();
-            let center = m.center();
-            draw_magnifier_handles(
-                renderer,
-                viewport,
-                center.x - self.output_rect.left as f32,
-                center.y - self.output_rect.top as f32,
-                m.radius(),
-                accent,
-            );
+            let local = loupe_handles(m).map(|p| {
+                (
+                    p.x - self.output_rect.left as f32,
+                    p.y - self.output_rect.top as f32,
+                )
+            });
+            draw_handles(renderer, viewport, &local, accent);
         }
 
         // Draw fg_element (selection UI above annotations)
@@ -892,6 +1049,11 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
         use cosmic::iced::core::Event;
         use cosmic::iced::core::mouse::{Button, Event as MouseEvent};
 
+        if let Event::Keyboard(cosmic::iced::core::keyboard::Event::ModifiersChanged(mods)) = event
+        {
+            tree.state.downcast_mut::<InteractionState>().ctrl_down = mods.control();
+        }
+
         if self.output_ctx.is_active_output
             && matches!(event, Event::Mouse(_))
             && let Some(menu_layout) = layout.children().nth(3)
@@ -943,13 +1105,26 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                 .nth(MENU)
                 .is_some_and(|menu| menu.bounds().contains(pos))
         {
-            if self.ui.shape_popup_open {
-                shell.publish(Msg::close_shape_popup());
-                shell.capture_event();
-                return;
-            }
-            if self.ui.settings_drawer_open {
-                shell.publish(Msg::toggle_settings_drawer());
+            let ui = self.ui;
+            let close = if ui.shape_popup_open {
+                Some(Msg::close_shape_popup())
+            } else if ui.freehand_popup_open {
+                Some(Msg::close_freehand_popup())
+            } else if ui.stroke_popup_open {
+                Some(Msg::close_stroke_popup())
+            } else if ui.font_popup_open {
+                Some(Msg::close_font_popup())
+            } else if ui.delay_popup_open {
+                Some(Msg::close_delay_popup())
+            } else if ui.text_format_popup_open {
+                Some(Msg::text(TextAction::TogglePopup))
+            } else if ui.settings_drawer_open {
+                Some(Msg::toggle_settings_drawer())
+            } else {
+                None
+            };
+            if let Some(close) = close {
+                shell.publish(close);
                 shell.capture_event();
                 return;
             }
@@ -1006,10 +1181,8 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                 .position()
                 .is_some_and(|pos| layout_children[MENU].bounds().contains(pos));
 
-        // Shape, text and pixelate tools pick up their own kind
         let annotations = self.annotations;
-        let picking =
-            annotations.shape_mode.is_some() || annotations.text_mode || annotations.pixelate_mode;
+        let picking = annotations.any_mode_active() && !annotations.magnifier_mode;
         if picking
             && !click_inside_toolbar
             && !self.ui.move_mode
@@ -1022,15 +1195,20 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                 pos.y + self.output_rect.top as f32,
             );
             let point = Point::new(global_x, global_y);
-            let hit = annotations.operations().iter().rposition(|op| {
-                let any = op.as_any();
-                let own = any
-                    .downcast_ref::<ShapeOperation>()
-                    .is_some_and(|s| annotations.shape_mode == Some(s.kind))
-                    || (annotations.text_mode && any.is::<TextOperation>())
-                    || (annotations.pixelate_mode && any.is::<PixelateOperation>());
-                own && op.hit_test(point, false)
-            });
+            // A handle of the picked one first: a drag reshapes it.
+            if let Some((handles, which)) = self.handle_at(point) {
+                let anchor = handles.anchors[which];
+                let drag_state = tree.state.downcast_mut::<InteractionState>();
+                drag_state.resize = Some((
+                    handles.index,
+                    which,
+                    global_x - anchor.x,
+                    global_y - anchor.y,
+                ));
+                shell.capture_event();
+                return;
+            }
+            let hit = self.own_kind_hit(point);
             if hit.is_some() || annotations.selected.is_some() {
                 let drag_state = tree.state.downcast_mut::<InteractionState>();
                 // Double-clicking a text opens it for editing.
@@ -1096,6 +1274,35 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
             let global_y = pos.y + self.output_rect.top as f32;
             let drag_state = tree.state.downcast_mut::<InteractionState>();
 
+            if let Some((index, which, dx, dy)) = drag_state.resize {
+                match mouse_event {
+                    MouseEvent::CursorMoved { .. } => {
+                        // an annotation may stick out, and its handle with it.
+                        let (mut px, mut py) = (global_x - dx, global_y - dy);
+                        // Ctrl: square, or 45°, against the fixed other point, as when drawing.
+                        if drag_state.ctrl_down
+                            && let Some(handles) = self.picked_handles()
+                            && handles.index == index
+                            && let Some(kind) = handles.kind
+                        {
+                            let fixed = handles.anchors[1 - which];
+                            (px, py) = crate::widget::overlays::constrain_shape(
+                                kind, fixed.x, fixed.y, px, py,
+                            );
+                        }
+                        shell.publish(Msg::resize_annotation(index, which, px, py));
+                        shell.capture_event();
+                        return;
+                    }
+                    MouseEvent::ButtonReleased(Button::Left) => {
+                        drag_state.resize = None;
+                        shell.capture_event();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+
             if let Some((index, last_x, last_y)) = drag_state.move_drag {
                 match mouse_event {
                     MouseEvent::CursorMoved { .. } => {
@@ -1141,6 +1348,22 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                             } else if any.is::<MagnifierOperation>() {
                                 Some(vec![
                                     Msg::set_shape_tool(crate::config::ShapeTool::Magnifier),
+                                    Msg::select_annotation(Some(index)),
+                                ])
+                            } else if let Some(shape) = any.downcast_ref::<ShapeOperation>() {
+                                crate::config::ShapeTool::SHAPES
+                                    .iter()
+                                    .copied()
+                                    .find(|tool| tool.shape_kind() == Some(shape.kind))
+                                    .map(|tool| {
+                                        vec![
+                                            Msg::set_shape_tool(tool),
+                                            Msg::select_annotation(Some(index)),
+                                        ]
+                                    })
+                            } else if any.is::<PixelateOperation>() {
+                                Some(vec![
+                                    Msg::set_shape_tool(crate::config::ShapeTool::Pixelate),
                                     Msg::select_annotation(Some(index)),
                                 ])
                             } else {
@@ -1210,7 +1433,6 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                 }
             }
 
-            // Handle magnifier tool: create new, or select / move / resize existing
             if self.annotations.magnifier_mode {
                 let drag_state = tree.state.downcast_mut::<InteractionState>();
 
@@ -1220,48 +1442,66 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
 
                 match mouse_event {
                     MouseEvent::ButtonPressed(Button::Left) => {
-                        // 1. Grabbing the ring of the selected magnifier -> resize
                         if let Some(sel) = self.annotations.selected
                             && let Some(m) = self.annotations.magnifier(sel)
                         {
-                            let Point { x: cx, y: cy } = m.center();
-                            if (dist_to(cx, cy) - m.radius()).abs() <= MAGNIFIER_RING_GRAB {
+                            let at = Point::new(cursor_gx, cursor_gy);
+                            let [loupe, source] = loupe_handles(m);
+                            if at.distance(loupe) <= HANDLE_GRAB {
                                 drag_state.drag = Some(MagnifierDrag::Resize { index: sel });
+                                shell.capture_event();
+                                return;
+                            }
+                            if at.distance(source) <= HANDLE_GRAB {
+                                drag_state.drag = Some(MagnifierDrag::ResizeSource { index: sel });
                                 shell.capture_event();
                                 return;
                             }
                         }
 
-                        // 2. Clicking inside an existing loupe -> select + move (topmost first)
-                        let mut hit = None;
-                        for (i, m) in self.annotations.magnifiers().rev() {
+                        let hit = self.annotations.magnifiers().rev().find_map(|(i, m)| {
                             let Point { x: cx, y: cy } = m.center();
                             if dist_to(cx, cy) <= m.radius() {
-                                hit = Some((i, cx, cy));
-                                break;
+                                Some((
+                                    i,
+                                    MagnifierDrag::Move {
+                                        index: i,
+                                        grab_dx: cursor_gx - cx,
+                                        grab_dy: cursor_gy - cy,
+                                    },
+                                ))
+                            } else if dist_to(m.source.x, m.source.y) <= m.source_radius {
+                                Some((
+                                    i,
+                                    MagnifierDrag::MoveSource {
+                                        index: i,
+                                        grab_dx: cursor_gx - m.source.x,
+                                        grab_dy: cursor_gy - m.source.y,
+                                    },
+                                ))
+                            } else {
+                                None
                             }
-                        }
-                        if let Some((i, cx, cy)) = hit {
-                            drag_state.drag = Some(MagnifierDrag::Move {
-                                index: i,
-                                grab_dx: cursor_gx - cx,
-                                grab_dy: cursor_gy - cy,
-                            });
+                        });
+                        if let Some((i, drag)) = hit {
+                            drag_state.drag = Some(drag);
                             shell.publish(Msg::select_annotation(Some(i)));
                             shell.capture_event();
                             return;
                         }
 
-                        // 3. Empty space with a loupe selected -> only deselect it
                         if self.annotations.selected.is_some() {
                             shell.publish(Msg::select_annotation(None));
                             shell.capture_event();
                             return;
                         }
-                        // 4. Empty space inside the selection -> start a new loupe
                         if self.inside_selection(pos) {
                             if let Some((x, y)) = self.clamp_to_selection(pos) {
-                                shell.publish(Msg::magnifier_start(x, y));
+                                shell.publish(if self.annotations.magnifier_drawing.is_some() {
+                                    Msg::magnifier_end(x, y)
+                                } else {
+                                    Msg::magnifier_start(x, y)
+                                });
                             }
                             shell.capture_event();
                         }
@@ -1281,8 +1521,25 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                             let index = *index;
                             if let Some(m) = self.annotations.magnifier(index) {
                                 let Point { x: cx, y: cy } = m.center();
-                                let r = dist_to(cx, cy);
-                                shell.publish(Msg::magnifier_resize(index, r));
+                                shell.publish(Msg::magnifier_resize(index, dist_to(cx, cy)));
+                                shell.capture_event();
+                            }
+                        }
+                        Some(MagnifierDrag::MoveSource {
+                            index,
+                            grab_dx,
+                            grab_dy,
+                        }) => {
+                            let (index, nx, ny) =
+                                (*index, cursor_gx - grab_dx, cursor_gy - grab_dy);
+                            shell.publish(Msg::magnifier_move_source(index, nx, ny));
+                            shell.capture_event();
+                        }
+                        Some(MagnifierDrag::ResizeSource { index }) => {
+                            let index = *index;
+                            if let Some(m) = self.annotations.magnifier(index) {
+                                let r = dist_to(m.source.x, m.source.y);
+                                shell.publish(Msg::magnifier_resize_source(index, r));
                                 shell.capture_event();
                             }
                         }
@@ -1291,21 +1548,18 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                     MouseEvent::ButtonReleased(Button::Left) => {
                         if drag_state.drag.take().is_some() {
                             shell.capture_event();
-                            return;
-                        }
-                        if self.annotations.magnifier_drawing.is_some() {
-                            if let Some((x, y)) = self.clamp_to_selection(pos) {
-                                shell.publish(Msg::magnifier_end(x, y));
-                            }
-                            shell.capture_event();
                         }
                     }
                     MouseEvent::WheelScrolled { delta } => {
                         if let Some(sel) = self.annotations.selected
                             && let Some(m) = self.annotations.magnifier(sel)
                         {
-                            let Point { x: cx, y: cy } = m.center();
-                            if dist_to(cx, cy) <= m.radius() {
+                            // Over either circle.
+                            if viewer_tools::ToolOperation::hit_test(
+                                m,
+                                Point::new(cursor_gx, cursor_gy),
+                                false,
+                            ) {
                                 let step = match delta {
                                     cosmic::iced::core::mouse::ScrollDelta::Lines { y, .. } => *y,
                                     cosmic::iced::core::mouse::ScrollDelta::Pixels {
@@ -1313,9 +1567,8 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                                     } => *y / 40.0,
                                 };
                                 if step != 0.0 {
-                                    let new_zoom = step
-                                        .signum()
-                                        .mul_add(MAGNIFIER_SCROLL_STEP, m.magnification);
+                                    let new_zoom =
+                                        step.signum().mul_add(MAGNIFIER_SCROLL_STEP, m.zoom());
                                     shell.publish(Msg::magnifier_set_zoom(sel, new_zoom));
                                     shell.capture_event();
                                 }
@@ -1364,27 +1617,69 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
                 .any(|child| child.bounds().contains(pos))
         });
 
-        // Move: open hand over a pickable annotation, closed while carrying.
-        if self.ui.move_mode && !over_chrome {
-            let dragging = state
-                .state
-                .downcast_ref::<InteractionState>()
-                .move_drag
-                .is_some();
-            if dragging {
+        let interaction = state.state.downcast_ref::<InteractionState>();
+        if !over_chrome {
+            if interaction.move_drag.is_some()
+                || matches!(
+                    interaction.drag,
+                    Some(MagnifierDrag::Move { .. } | MagnifierDrag::MoveSource { .. })
+                )
+            {
                 return cosmic::iced::mouse::Interaction::Grabbing;
             }
-            if let Some(pos) = cursor.position() {
-                let global_x = pos.x + self.output_rect.left as f32;
-                let global_y = pos.y + self.output_rect.top as f32;
+            if matches!(
+                interaction.drag,
+                Some(MagnifierDrag::Resize { .. } | MagnifierDrag::ResizeSource { .. })
+            ) {
+                return cosmic::iced::mouse::Interaction::ResizingDiagonallyDown;
+            }
+            if interaction.resize.is_some() {
+                return if self.picked_handles().is_some_and(|h| h.corners) {
+                    cosmic::iced::mouse::Interaction::ResizingDiagonallyDown
+                } else {
+                    cosmic::iced::mouse::Interaction::Grabbing
+                };
+            }
+        }
+
+        if !over_chrome
+            && !self.text_open
+            && let Some(pos) = cursor.position()
+        {
+            let point = Point::new(
+                pos.x + self.output_rect.left as f32,
+                pos.y + self.output_rect.top as f32,
+            );
+            if self.ui.move_mode {
+                return if self.annotations.stack.hit(point).is_some() {
+                    cosmic::iced::mouse::Interaction::Grab
+                } else {
+                    cosmic::iced::mouse::Interaction::default()
+                };
+            } else if let Some((handles, _)) = self.handle_at(point) {
+                return if handles.corners {
+                    cosmic::iced::mouse::Interaction::ResizingDiagonallyDown
+                } else {
+                    cosmic::iced::mouse::Interaction::Grab
+                };
+            } else if self.annotations.magnifier_mode {
+                if let Some(sel) = self.annotations.selected
+                    && let Some(m) = self.annotations.magnifier(sel)
+                    && loupe_handles(m)
+                        .iter()
+                        .any(|h| point.distance(*h) <= HANDLE_GRAB)
+                {
+                    return cosmic::iced::mouse::Interaction::ResizingDiagonallyDown;
+                }
                 if self
                     .annotations
-                    .stack
-                    .hit(Point::new(global_x, global_y))
-                    .is_some()
+                    .magnifiers()
+                    .any(|(_, m)| viewer_tools::ToolOperation::hit_test(m, point, false))
                 {
                     return cosmic::iced::mouse::Interaction::Grab;
                 }
+            } else if self.own_kind_hit(point).is_some() {
+                return cosmic::iced::mouse::Interaction::Grab;
             }
         }
 
@@ -1488,8 +1783,12 @@ impl cosmic::iced::core::Widget<Msg, cosmic::Theme, cosmic::Renderer>
             }
         }
 
-        // Default to crosshair for rectangle selection area
-        cosmic::iced::mouse::Interaction::Crosshair
+        // A crosshair offers to draw out a region. Picking a screen is a click.
+        if matches!(self.choice, Choice::Output(_)) {
+            cosmic::iced::mouse::Interaction::default()
+        } else {
+            cosmic::iced::mouse::Interaction::Crosshair
+        }
     }
 
     fn overlay<'b>(

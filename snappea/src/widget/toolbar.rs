@@ -11,6 +11,9 @@ use cosmic::iced::core::{Background, Border, Color};
 use cosmic::iced::widget::row;
 use cosmic::widget::{button, icon, text, tooltip};
 
+/// Distance between an unmoved toolbar and the bottom of its output.
+pub const BOTTOM_MARGIN: f32 = 64.0;
+
 /// Icon size inside a toolbar button. Smaller than the button so the padding
 /// separates the tools.
 const BTN_SIZE: f32 = 16.0;
@@ -100,6 +103,8 @@ const fn ring_fill() -> Color {
         0.3,
     )
 }
+/// Pixelation block sizes.
+const PIXELATE_PRESETS: &[f32] = &[8.0, 12.0, 16.0, 24.0, 32.0, 48.0];
 
 /// A filled color disc the size of a swatch.
 fn swatch_disc<'a, Msg: 'a>(fill: Color) -> Element<'a, Msg> {
@@ -163,30 +168,16 @@ fn swatch_slot<'a, Msg: 'a>(face: Element<'a, Msg>, selected: Option<Color>) -> 
     }
 }
 
-/// Helper to create an SVG icon at a fixed pixel size
-fn toolbar_icon(icon_name: &str, size: u16) -> cosmic::iced::widget::svg::Svg<'_, cosmic::Theme> {
-    let icon_handle = icon::Icon::from(icon::from_name(icon_name).size(size))
-        .into_svg_handle()
-        .expect("Icon should be SVG");
-
-    cosmic::iced::widget::svg::Svg::new(icon_handle).symbolic(true)
+/// Helper to create an icon at a fixed pixel size.
+fn toolbar_icon(icon_name: &str, size: u16) -> icon::Icon {
+    icon::from_name(icon_name).size(size).icon()
 }
 
-/// Helper to create an SVG icon tinted with a custom color
-pub fn toolbar_icon_colored(
-    icon_name: &str,
-    size: u16,
-    color: Color,
-) -> cosmic::iced::widget::svg::Svg<'static, cosmic::Theme> {
-    let icon_handle = icon::Icon::from(icon::from_name(icon_name).size(size))
-        .into_svg_handle()
-        .expect("Icon should be SVG");
-
-    cosmic::iced::widget::svg::Svg::new(icon_handle)
-        .symbolic(true)
-        .class(cosmic::theme::Svg::Custom(Rc::new(move |_theme| {
-            cosmic::iced::widget::svg::Style { color: Some(color) }
-        })))
+/// Helper to create an icon tinted with a custom color (tint applies to SVG icons only)
+pub fn toolbar_icon_colored(icon_name: &str, size: u16, color: Color) -> icon::Icon {
+    toolbar_icon(icon_name, size).class(cosmic::theme::Svg::Custom(Rc::new(move |_theme| {
+        cosmic::iced::widget::svg::Style { color: Some(color) }
+    })))
 }
 
 use crate::config::{Container, SaveLocationChoice, ShapeTool, VideoSaveLocationChoice};
@@ -211,8 +202,7 @@ pub struct AnnotateSection<'a, Msg> {
     pub thickness: f32,
     pub highlighter_thickness: f32,
     pub pixelate_block_size: f32,
-    /// Magnifier zoom factor, edited by the same dropdown as the thicknesses
-    pub magnification: f32,
+    pub magnifier_ring_width: f32,
     pub shape_popup_open: bool,
     /// Whether the pen/highlighter dropdown is open
     pub freehand_popup_open: bool,
@@ -225,6 +215,7 @@ pub struct AnnotateSection<'a, Msg> {
     pub text_style_control: Element<'a, Msg>,
     pub text_align_control: Element<'a, Msg>,
     pub on_text_format_popup: Msg,
+    pub text_backdrop_control: Element<'a, Msg>,
     pub stroke_popup_open: bool,
     /// Whether there is anything to take back, and anything to put back
     pub can_undo: bool,
@@ -318,6 +309,27 @@ fn dropdown_value_face<'a, Msg: 'a>(label: String) -> Element<'a, Msg> {
     .into()
 }
 
+/// A dropdown face for the value slot showing an icon instead of a number, as
+/// wide as [`dropdown_value_face`] so the toolbar keeps its width across tools.
+fn dropdown_icon_value_face<'a, Msg: 'a>(icon_name: &'a str) -> Element<'a, Msg> {
+    row![
+        cosmic::widget::container(
+            toolbar_icon(icon_name, ICON_PX)
+                .width(Length::Fixed(BTN_SIZE))
+                .height(Length::Fixed(BTN_SIZE)),
+        )
+        .width(Length::Fixed(VALUE_FACE_W))
+        .height(Length::Fixed(BTN_SIZE))
+        .align_x(cosmic::iced::core::alignment::Horizontal::Center),
+        toolbar_icon("pan-down-symbolic", 24)
+            .width(Length::Fixed(CHEVRON))
+            .height(Length::Fixed(CHEVRON)),
+    ]
+    .spacing(BTN_GAP)
+    .align_y(cosmic::iced::core::Alignment::Center)
+    .into()
+}
+
 /// A value dropdown's trigger, dead when the armed tool has no number to set.
 fn dropdown_value_trigger_maybe<'a, Msg: Clone + 'static>(
     label: String,
@@ -390,15 +402,11 @@ fn dropdown_row<Msg: Clone + 'static>(
         .into()
 }
 
-/// Pixelation block sizes.
-const PIXELATE_PRESETS: &[f32] = &[8.0, 12.0, 16.0, 24.0, 32.0, 48.0];
-/// Magnifier zoom factors.
-const MAGNIFIER_PRESETS: &[f32] = &[1.5, 2.0, 2.5, 3.0, 4.0, 6.0, 8.0, 10.0];
-
 /// Build the annotation tools, dropdowns and color swatches.
 fn build_annotate_row<'a, Msg: Clone + 'static>(
     annotate: AnnotateSection<'a, Msg>,
     space_xxs: u16,
+    popup_position: cosmic::widget::popover::Position,
 ) -> Element<'a, Msg> {
     let tool_btn = |tool: ShapeTool, msg: Msg| -> Element<'a, Msg> {
         let selected = annotate.active_tool == Some(tool);
@@ -475,7 +483,7 @@ fn build_annotate_row<'a, Msg: Clone + 'static>(
             }
             pop = pop
                 .popup(popup_panel(list).width(Length::Fixed(180.0)))
-                .position(cosmic::widget::popover::Position::Top)
+                .position(popup_position)
                 .on_close(annotate.on_freehand_popup.clone());
         }
         pop.into()
@@ -550,7 +558,7 @@ fn build_annotate_row<'a, Msg: Clone + 'static>(
         }
         shapes = shapes
             .popup(popup_panel(list).width(Length::Fixed(180.0)))
-            .position(cosmic::widget::popover::Position::Top)
+            .position(popup_position)
             .on_close(annotate.on_shape_popup.clone());
     }
 
@@ -568,9 +576,11 @@ fn build_annotate_row<'a, Msg: Clone + 'static>(
             px,
         ),
         Some(ShapeTool::Pixelate) => (PIXELATE_PRESETS, annotate.pixelate_block_size, px),
-        Some(ShapeTool::Magnifier) => (MAGNIFIER_PRESETS, annotate.magnification, |v| {
-            format!("{v:.1}x")
-        }),
+        Some(ShapeTool::Magnifier) => (
+            STROKE_PRESETS_PX.as_slice(),
+            annotate.magnifier_ring_width,
+            px,
+        ),
         _ => (STROKE_PRESETS_PX.as_slice(), annotate.thickness, px),
     };
     let size_dropdown: Element<'a, Msg> = {
@@ -591,7 +601,7 @@ fn build_annotate_row<'a, Msg: Clone + 'static>(
             }
             pop = pop
                 .popup(popup_panel(list).width(Length::Fixed(110.0)))
-                .position(cosmic::widget::popover::Position::Top)
+                .position(popup_position)
                 .on_close(annotate.on_stroke_popup.clone());
         }
         pop.into()
@@ -602,7 +612,7 @@ fn build_annotate_row<'a, Msg: Clone + 'static>(
     let text_armed = annotate.active_tool == Some(ShapeTool::Text);
     let text_format_dropdown: Element<'a, Msg> = {
         let trigger = tooltip(
-            button::custom(dropdown_face("font-symbolic"))
+            button::custom(dropdown_icon_value_face("font-symbolic"))
                 .class(if annotate.text_format_popup_open {
                     cosmic::theme::Button::Suggested
                 } else {
@@ -624,11 +634,13 @@ fn build_annotate_row<'a, Msg: Clone + 'static>(
                 font_row,
                 annotate.text_style_control,
                 annotate.text_align_control,
+                text::body(fl!("text-background")),
+                annotate.text_backdrop_control,
             ]
             .spacing(space_xxs);
             pop = pop
-                .popup(popup_panel(panel).width(Length::Shrink))
-                .position(cosmic::widget::popover::Position::Top)
+                .popup(popup_panel(panel).width(Length::Fixed(296.0)))
+                .position(popup_position)
                 .on_close(annotate.on_text_format_popup.clone());
         }
         pop.into()
@@ -680,7 +692,7 @@ fn build_annotate_row<'a, Msg: Clone + 'static>(
     if let Some(panel) = annotate.color_picker_panel {
         picker = picker
             .popup(popup_panel(panel).width(Length::Fixed(264.0)))
-            .position(cosmic::widget::popover::Position::Top)
+            .position(popup_position)
             .on_close(annotate.on_color_picker_toggle.clone());
     }
     swatches = swatches.push(Element::from(picker));
@@ -1003,16 +1015,11 @@ fn grip_icon() -> cosmic::iced::widget::svg::Svg<'static, cosmic::Theme> {
 }
 
 /// Screenshot mode icon, embedded for the same reason.
-fn screen_capture_icon() -> cosmic::iced::widget::svg::Svg<'static, cosmic::Theme> {
+fn screen_capture_icon() -> icon::Icon {
     const SCREEN_CAPTURE: &[u8] =
         include_bytes!("../../data/icons/scalable/actions/screen-capture-symbolic.svg");
 
-    cosmic::iced::widget::svg::Svg::new(cosmic::iced::widget::svg::Handle::from_memory(
-        SCREEN_CAPTURE,
-    ))
-    .symbolic(true)
-    .width(Length::Fixed(BTN_SIZE))
-    .height(Length::Fixed(BTN_SIZE))
+    icon::icon(icon::from_svg_bytes(SCREEN_CAPTURE).symbolic(true)).size(ICON_PX)
 }
 
 /// A run of buttons behind its own divider, shown `progress` of the way. The
@@ -1355,11 +1362,11 @@ fn close_button<'a, Msg: Clone + 'static>(on_press: Msg, tip: String) -> Element
 
 /// A toolbar button: an icon in the standard square, lit while `selected`.
 fn tool_button<Msg: Clone + 'static>(
-    icon: cosmic::iced::widget::svg::Svg<'_, cosmic::Theme>,
+    icon: icon::Icon,
     selected: bool,
     on_press: Option<Msg>,
     tip: String,
-) -> Element<'_, Msg> {
+) -> Element<'static, Msg> {
     tooltip(
         button::custom(
             icon.width(Length::Fixed(BTN_SIZE))
@@ -1504,9 +1511,6 @@ fn settings_button<'a, Msg: Clone + 'static>(open: bool, on_press: Msg) -> Eleme
     .into()
 }
 
-/// Distance between an unmoved toolbar and the bottom of its output.
-pub const BOTTOM_MARGIN: f32 = 32.0;
-
 /// Top-left corner of a toolbar of `size` on an output of `output` size: `pos`
 /// if it was moved there, kept on the output, otherwise centered along the bottom.
 #[must_use]
@@ -1516,6 +1520,18 @@ pub fn toolbar_origin(pos: Option<(f32, f32)>, size: (f32, f32), output: (f32, f
         || (room.0 / 2.0, (room.1 - BOTTOM_MARGIN).max(0.0)),
         |(x, y)| (x.clamp(0.0, room.0), y.clamp(0.0, room.1)),
     )
+}
+
+/// Popups should open away from the nearer edge of an output.
+#[must_use]
+pub fn popup_position(
+    pos: Option<(f32, f32)>,
+    output_height: f32,
+) -> cosmic::widget::popover::Position {
+    match pos {
+        Some((_, y)) if y < output_height / 2.0 => cosmic::widget::popover::Position::Bottom,
+        _ => cosmic::widget::popover::Position::Top,
+    }
 }
 
 /// A toolbar on a full-output surface: at `pos`, or centered along the bottom.
@@ -1624,6 +1640,7 @@ pub struct CaptureToolbar<'a, Msg> {
     pub on_capture_mode_video: Msg,
     pub annotate: AnnotateSection<'a, Msg>,
     pub settings: SettingsMenu<'a, Msg>,
+    pub popup_position: cosmic::widget::popover::Position,
 }
 
 /// State and callbacks for the toolbar while a delayed capture waits.
@@ -1665,6 +1682,7 @@ pub struct RecordingToolbar<'a, Msg> {
     pub on_fade_popup: Msg,
     pub on_select_color: Box<dyn Fn(AnnotateColor) -> Msg + 'a>,
     pub on_select_fade: Box<dyn Fn(f32) -> Msg + 'a>,
+    pub popup_position: cosmic::widget::popover::Position,
     pub on_thickness_popup: Msg,
     pub on_select_thickness: Box<dyn Fn(f32) -> Msg + 'a>,
 }
@@ -1834,7 +1852,7 @@ fn capture_sections<Msg: Clone + 'static>(t: CaptureToolbar<'_, Msg>) -> Section
             }
             pop = pop
                 .popup(popup_panel(list).width(Length::Fixed(150.0)))
-                .position(cosmic::widget::popover::Position::Top)
+                .position(t.popup_position)
                 .on_close(t.on_delay_popup);
         }
         pop.into()
@@ -1851,7 +1869,7 @@ fn capture_sections<Msg: Clone + 'static>(t: CaptureToolbar<'_, Msg>) -> Section
             let on_close = t.settings.on_toggle.clone();
             pop = pop
                 .popup(build_settings_menu(t.settings, t.is_video_mode))
-                .position(cosmic::widget::popover::Position::Top)
+                .position(t.popup_position)
                 .on_close(on_close);
         }
         pop.into()
@@ -1892,7 +1910,10 @@ fn capture_sections<Msg: Clone + 'static>(t: CaptureToolbar<'_, Msg>) -> Section
             p.target,
         )),
         tools: Some((tools, p.tools)),
-        annotate_row: Some((build_annotate_row(t.annotate, t.space_xxs), p.annotate_row)),
+        annotate_row: Some((
+            build_annotate_row(t.annotate, t.space_xxs, t.popup_position),
+            p.annotate_row,
+        )),
         pencil: None,
         pen_settings: None,
         elapsed: None,
@@ -2014,7 +2035,7 @@ fn recording_sections<'a, Msg: Clone + 'static>(t: RecordingToolbar<'a, Msg>) ->
             }
             fade = fade
                 .popup(popup_panel(list).width(Length::Fixed(150.0)))
-                .position(cosmic::widget::popover::Position::Top)
+                .position(t.popup_position)
                 .on_close(t.on_fade_popup.clone());
         }
 
@@ -2035,7 +2056,7 @@ fn recording_sections<'a, Msg: Clone + 'static>(t: RecordingToolbar<'a, Msg>) ->
             }
             thickness = thickness
                 .popup(popup_panel(list).width(Length::Fixed(110.0)))
-                .position(cosmic::widget::popover::Position::Top)
+                .position(t.popup_position)
                 .on_close(t.on_thickness_popup.clone());
         }
 
@@ -2095,5 +2116,23 @@ fn recording_sections<'a, Msg: Clone + 'static>(t: RecordingToolbar<'a, Msg>) ->
         end: 1.0 - transition,
         space_s: spacing.space_s,
         space_xxs: spacing.space_xxs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmic::widget::popover::Position;
+
+    #[test]
+    fn popups_open_away_from_the_nearer_edge() {
+        assert!(matches!(super::popup_position(None, 1080.0), Position::Top));
+        assert!(matches!(
+            super::popup_position(Some((0.0, 20.0)), 1080.0),
+            Position::Bottom
+        ));
+        assert!(matches!(
+            super::popup_position(Some((0.0, 900.0)), 1080.0),
+            Position::Top
+        ));
     }
 }

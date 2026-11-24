@@ -32,7 +32,7 @@ fn outline(ink: Color) -> Color {
 }
 
 /// Clearance between a picked annotation and its selection box.
-const SELECTION_PAD: f32 = 4.0;
+pub const SELECTION_PAD: f32 = 4.0;
 
 /// Width of that box's two strokes.
 const SELECTION_BORDER: f32 = 1.5;
@@ -54,6 +54,7 @@ pub struct ShapesOverlay<'a, Message: Clone + 'static> {
     pub magnifier_drawing: Option<(f32, f32)>,
     pub pixelation_block_size: f32,
     pub magnifier_magnification: f32,
+    pub magnifier_ring_width: f32,
     pub shape_mode: Option<ShapeKind>,
     pub text_mode: bool,
     pub pen_mode: bool,
@@ -84,6 +85,10 @@ pub struct ShapesState {
     /// Whether the pointer went down on a text label and has not come up. Tracked
     /// here because the view is rebuilt between press and release.
     pub text_pressed: bool,
+    /// Whether the pointer is on this output. A window it has left keeps
+    /// reporting the last position it saw, so only the one it is on previews
+    /// a drag.
+    pub pointer_inside: bool,
 }
 
 impl ShapesState {
@@ -91,6 +96,22 @@ impl ShapesState {
     pub const fn latch_ctrl_if_needed(&mut self, drawing_active: bool) {
         if drawing_active && self.ctrl_down {
             self.ctrl_latched = true;
+        }
+    }
+}
+
+/// If ctrl is held down, areas become square, lines snap to 45°.
+pub fn constrain_shape(kind: ShapeKind, sx: f32, sy: f32, ex: f32, ey: f32) -> (f32, f32) {
+    use ShapeKind as K;
+    match kind {
+        K::Line | K::Arrow => snap_to_45_degrees(sx, sy, ex, ey),
+        _ => {
+            let dx = ex - sx;
+            let dy = ey - sy;
+            let side = dx.abs().min(dy.abs());
+            let sign_x = if dx < 0.0 { -1.0 } else { 1.0 };
+            let sign_y = if dy < 0.0 { -1.0 } else { 1.0 };
+            (side.mul_add(sign_x, sx), side.mul_add(sign_y, sy))
         }
     }
 }
@@ -150,23 +171,9 @@ impl<Message: Clone + 'static> ShapesOverlay<'_, Message> {
         })
     }
 
-    /// What holding Ctrl means for this shape: areas become square, lines snap to 45°.
+    /// What holding Ctrl means for this shape, see [`constrain_shape`].
     fn constrain(kind: ShapeKind, sx: f32, sy: f32, ex: f32, ey: f32) -> (f32, f32) {
-        use ShapeKind as K;
-        match kind {
-            K::Line | K::Arrow => snap_to_45_degrees(sx, sy, ex, ey),
-            _ => Self::constrain_end(sx, sy, ex, ey),
-        }
-    }
-
-    /// Constrain end point to form a square/circle (when Ctrl is held)
-    fn constrain_end(sx: f32, sy: f32, ex: f32, ey: f32) -> (f32, f32) {
-        let dx = ex - sx;
-        let dy = ey - sy;
-        let side = dx.abs().min(dy.abs());
-        let sign_x = if dx < 0.0 { -1.0 } else { 1.0 };
-        let sign_y = if dy < 0.0 { -1.0 } else { 1.0 };
-        (side.mul_add(sign_x, sx), side.mul_add(sign_y, sy))
+        constrain_shape(kind, sx, sy, ex, ey)
     }
 
     /// Whether any drawing gesture handled by this overlay is in progress.
@@ -199,6 +206,14 @@ impl<Message: Clone + 'static> canvas::Program<Message, cosmic::Theme, cosmic::R
         };
 
         match event {
+            canvas::Event::Mouse(MouseEvent::CursorEntered | MouseEvent::CursorMoved { .. }) => {
+                state.pointer_inside = true;
+            }
+            canvas::Event::Mouse(MouseEvent::CursorLeft) => state.pointer_inside = false,
+            _ => {}
+        }
+
+        match event {
             canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 state.ctrl_down = mods.control();
                 state.latch_ctrl_if_needed(self.drawing_active());
@@ -212,7 +227,7 @@ impl<Message: Clone + 'static> canvas::Program<Message, cosmic::Theme, cosmic::R
                     && let Some(ref cb) = self.on_text_drag
                     && let Some(pos) = cursor.position_in(bounds)
                 {
-                    // The preview clamps to the selection itself.
+                    // The preview clamps to the screens itself.
                     let gx = pos.x + self.output_rect.left as f32;
                     let gy = pos.y + self.output_rect.top as f32;
                     return Some(canvas::Action::publish(cb(gx, gy)));
@@ -233,6 +248,16 @@ impl<Message: Clone + 'static> canvas::Program<Message, cosmic::Theme, cosmic::R
             }
             canvas::Event::Mouse(MouseEvent::ButtonPressed(Button::Left)) => {
                 let pos = cursor.position_in(bounds)?;
+                // A label may stick out of the region, so its presses go through
+                // anywhere, unclamped. The text handler keeps new labels inside.
+                if (self.text_mode || self.text_edit.is_some())
+                    && let Some(ref cb) = self.on_text_press
+                {
+                    state.text_pressed = true;
+                    let gx = pos.x + self.output_rect.left as f32;
+                    let gy = pos.y + self.output_rect.top as f32;
+                    return Some(canvas::Action::publish(cb(gx, gy)).and_capture());
+                }
                 if !self.inside_selection(pos) {
                     return None;
                 }
@@ -242,12 +267,6 @@ impl<Message: Clone + 'static> canvas::Program<Message, cosmic::Theme, cosmic::R
                 let gx = cx + self.output_rect.left as f32;
                 let gy = cy + self.output_rect.top as f32;
 
-                if (self.text_mode || self.text_edit.is_some())
-                    && let Some(ref cb) = self.on_text_press
-                {
-                    state.text_pressed = true;
-                    return Some(canvas::Action::publish(cb(gx, gy)).and_capture());
-                }
                 if let Some(kind) = self.shape_mode {
                     state.ctrl_latched = state.ctrl_down;
                     if let Some(ref cb) = self.on_shape_start {
@@ -262,17 +281,19 @@ impl<Message: Clone + 'static> canvas::Program<Message, cosmic::Theme, cosmic::R
             }
             canvas::Event::Mouse(MouseEvent::ButtonReleased(Button::Left)) => {
                 let pos = cursor.position_in(bounds)?;
+                if state.text_pressed
+                    && let Some(ref cb) = self.on_text_release
+                {
+                    state.text_pressed = false;
+                    let gx = pos.x + self.output_rect.left as f32;
+                    let gy = pos.y + self.output_rect.top as f32;
+                    return Some(canvas::Action::publish(cb(gx, gy)).and_capture());
+                }
                 // Clamp and convert to global coordinates
                 let (cx, cy) = clamp_pos(pos.x, pos.y);
                 let gx = cx + self.output_rect.left as f32;
                 let gy = cy + self.output_rect.top as f32;
 
-                if state.text_pressed
-                    && let Some(ref cb) = self.on_text_release
-                {
-                    state.text_pressed = false;
-                    return Some(canvas::Action::publish(cb(gx, gy)).and_capture());
-                }
                 if let Some(kind) = self.shape_mode
                     && let Some((sx, sy)) = self.shape_drawing
                 {
@@ -316,6 +337,7 @@ impl<Message: Clone + 'static> canvas::Program<Message, cosmic::Theme, cosmic::R
         let origin = Point::new(self.output_rect.left as f32, self.output_rect.top as f32);
         let cursor_global = cursor
             .position_in(bounds)
+            .filter(|_| state.pointer_inside)
             .map(|p| Point::new(p.x + origin.x, p.y + origin.y));
         let constrain = state.ctrl_down || state.ctrl_latched;
         let ink: Color = self.shape_color.into();
@@ -406,13 +428,14 @@ impl<Message: Clone + 'static> canvas::Program<Message, cosmic::Theme, cosmic::R
         if let Some(start) = self.magnifier_drawing
             && let Some(c) = cursor_global
         {
-            MagnifierOperation::new(
+            let mut loupe = MagnifierOperation::new(
                 Point::new(start.0, start.1),
                 c,
                 self.magnifier_magnification,
                 ink,
-            )
-            .draw_sampled(&mut frame, size, 1.0, false, Some(&self.source_over_all()));
+            );
+            loupe.ring_width = self.magnifier_ring_width;
+            loupe.draw_sampled(&mut frame, size, 1.0, false, Some(&self.source_over_all()));
         }
         if let Some(points) = self.stroke_drawing.as_ref()
             && points.len() >= 2
@@ -484,6 +507,31 @@ impl<Message: Clone + 'static> canvas::Program<Message, cosmic::Theme, cosmic::R
                     Stroke::default()
                         .with_color(outline(ink))
                         .with_width(MIN_RING_STROKE),
+                );
+            }
+            const PENCIL_ICON: f32 = 24.0;
+            // The tip of the pencil in `pencil-symbolic.svg` as fractions of its 16px box.
+            const TIP: (f32, f32) = (1.1 / 16.0, 13.9 / 16.0);
+            let pencil = cosmic::widget::icon::Icon::from(
+                cosmic::widget::icon::from_name(crate::config::ShapeTool::Pen.icon_name()).size(24),
+            )
+            .into_svg_handle();
+            if let Some(handle) = pencil {
+                frame.draw_svg(
+                    cosmic::iced::core::Rectangle::new(
+                        Point::new(
+                            TIP.0.mul_add(-PENCIL_ICON, pos.x),
+                            TIP.1.mul_add(-PENCIL_ICON, pos.y),
+                        ),
+                        Size::new(PENCIL_ICON, PENCIL_ICON),
+                    ),
+                    cosmic::iced::core::svg::Svg {
+                        handle,
+                        color: Some(ink),
+                        rotation: cosmic::iced::Radians(0.0),
+                        opacity: 1.0,
+                        border_radius: [0.0; 4],
+                    },
                 );
             }
         }
