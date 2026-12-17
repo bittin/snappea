@@ -6,10 +6,8 @@ settings = Settings
 annotate = Annotate
 capture-after-delay = Capture the selection in { $secs }s
 text-format = Font and Style
-text-background = Background
-backdrop-none = None
-backdrop-white = White
-backdrop-black = Black
+color = Color
+default-colors = Default colors
 type-here = Type here...
 move-toolbar = Drag to Move Toolbar
 screenshot-mode = Screenshot Mode
@@ -30,6 +28,7 @@ stop-recording = Stop Recording
 mute-audio = Mute audio
 unmute-audio = Unmute audio
 fade-duration = Fade: { $duration }s
+fade-never = Fade: Never
 
 # OCR tooltips
 copy-ocr-text = Copy Recognized Text (O)
@@ -53,7 +52,6 @@ delete-annotation = Delete selected annotation
 # Color picker
 hex = Hex
 rgb = RGB
-reset-to-default = Reset to default
 recent-colors = Recent colors
 copy = Copy
 copied = Copied!
@@ -93,6 +91,7 @@ low-disk-space = Less than { $limit } free in { $folder }
 # File dialogs
 browse-screenshots-title = Select save location for screenshots
 browse-videos-title = Select save location for videos
+save-as-title = Save screenshot as
 
 # OCR messages
 no-text-detected = No text detected
